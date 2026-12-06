@@ -8,6 +8,11 @@ import hashlib
 import hmac
 import time
 from urllib.parse import quote
+import os
+
+# 钉钉每天只推送一次：记录上一次推送所在的北京时间日期，避免原生 schedule
+# 与 Cloudflare/手动触发在一天内多次运行时重复推送。状态文件随仓库提交持久化。
+DINGTALK_STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'dingtalk_push_date')
 
 
 def get_beijing_time():
@@ -177,14 +182,15 @@ def push_dingtalk(webhook, title, content, secret=None):
             json_res = response.json()
             if json_res.get('errcode') == 0:
                 print(f"钉钉推送完毕：{json_res.get('errmsg')}")
-            else:
-                print(f"钉钉推送失败：{json_res.get('errmsg', '未知错误')}")
+                return True
+            print(f"钉钉推送失败：{json_res.get('errmsg', '未知错误')}")
         else:
             print(f"钉钉推送失败: {response.status_code}")
     except requests.exceptions.RequestException as e:
         print(f"钉钉推送异常: {e}")
     except Exception as e:
         print(f"钉钉推送发生未知异常: {e}")
+    return False
 
 
 def push_results(exec_results, summary, config: PushConfig):
@@ -294,9 +300,38 @@ def push_to_telegram_bot(exec_results, summary, config: PushConfig):
         print("未配置 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID 跳过telegram推送")
 
 
+def _dingtalk_already_pushed_today():
+    """当天（北京时间）已推送过钉钉则返回 True。
+
+    原生 schedule 与 Cloudflare 敲门、手动触发一天内可能运行多次，
+    用状态文件记录上次推送日期"YYYY-MM-DD"，一天只推一次。
+    """
+    today = get_beijing_time().strftime('%Y-%m-%d')
+    try:
+        with open(DINGTALK_STATE_FILE, 'r', encoding='utf-8') as f:
+            last = f.read().strip()
+        if last == today:
+            print(f"钉钉今日（{today}）已推送过，跳过重复推送")
+            return True
+    except (FileNotFoundError, OSError):
+        pass
+    return False
+
+
+def _mark_dingtalk_pushed():
+    """记录本次推送所属的北京时间日期。写入失败不影响主流程。"""
+    try:
+        with open(DINGTALK_STATE_FILE, 'w', encoding='utf-8') as f:
+            f.write(get_beijing_time().strftime('%Y-%m-%d'))
+    except OSError as e:
+        print(f"写入钉钉去重状态失败: {e}")
+
+
 def push_to_dingtalk(exec_results, summary, config: PushConfig):
     """推送到钉钉群机器人"""
     if config.dingtalk_webhook and config.dingtalk_webhook != '' and config.dingtalk_webhook != 'NO':
+        if _dingtalk_already_pushed_today():
+            return
         content = f'## {summary}'
         if len(exec_results) >= config.push_plus_max:
             content += '\n- 账号数量过多，详细情况请前往github actions中查看'
@@ -307,7 +342,9 @@ def push_to_dingtalk(exec_results, summary, config: PushConfig):
                     content += f'\n- 账号：{exec_result["user"]}刷步数成功，接口返回：{exec_result["msg"]}'
                 else:
                     content += f'\n- 账号：{exec_result["user"]}刷步数失败，失败原因：{exec_result["msg"]}'
-        push_dingtalk(config.dingtalk_webhook, f"{format_now()} 刷步数通知", content,
-                      config.dingtalk_secret)
+        pushed = push_dingtalk(config.dingtalk_webhook, f"{format_now()} 刷步数通知", content,
+                               config.dingtalk_secret)
+        if pushed:
+            _mark_dingtalk_pushed()
     else:
         print("未配置 DINGTALK_WEBHOOK 跳过钉钉推送")
