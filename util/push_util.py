@@ -10,9 +10,13 @@ import time
 from urllib.parse import quote
 import os
 
-# 钉钉每天只推送一次：记录上一次推送所在的北京时间日期，避免原生 schedule
-# 与 Cloudflare/手动触发在一天内多次运行时重复推送。状态文件随仓库提交持久化。
-DINGTALK_STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'dingtalk_push_date')
+# 钉钉推送去重：成功与失败各用一个状态文件，按北京时间日期记录。
+#   - 成功：当天推一次（原生 schedule 与 Cloudflare/手动触发撞一起时只推一次）
+#   - 失败：额外推一次，独立于成功状态，保证失败不会被成功去重吞掉
+# 状态文件随仓库提交持久化。
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DINGTALK_SUCCESS_STATE = os.path.join(_REPO_ROOT, 'dingtalk_success_date')
+DINGTALK_FAIL_STATE = os.path.join(_REPO_ROOT, 'dingtalk_fail_date')
 
 
 def get_beijing_time():
@@ -300,51 +304,53 @@ def push_to_telegram_bot(exec_results, summary, config: PushConfig):
         print("未配置 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID 跳过telegram推送")
 
 
-def _dingtalk_already_pushed_today():
-    """当天（北京时间）已推送过钉钉则返回 True。
-
-    原生 schedule 与 Cloudflare 敲门、手动触发一天内可能运行多次，
-    用状态文件记录上次推送日期"YYYY-MM-DD"，一天只推一次。
-    """
+def _dingtalk_already_pushed_today(state_file, label):
+    """指定状态文件记录的当天（北京时间）日期等于今天则返回 True。"""
     today = get_beijing_time().strftime('%Y-%m-%d')
     try:
-        with open(DINGTALK_STATE_FILE, 'r', encoding='utf-8') as f:
+        with open(state_file, 'r', encoding='utf-8') as f:
             last = f.read().strip()
         if last == today:
-            print(f"钉钉今日（{today}）已推送过，跳过重复推送")
+            print(f"钉钉{label}今日（{today}）已推送过，跳过重复推送")
             return True
     except (FileNotFoundError, OSError):
         pass
     return False
 
 
-def _mark_dingtalk_pushed():
+def _mark_dingtalk_pushed(state_file):
     """记录本次推送所属的北京时间日期。写入失败不影响主流程。"""
     try:
-        with open(DINGTALK_STATE_FILE, 'w', encoding='utf-8') as f:
+        with open(state_file, 'w', encoding='utf-8') as f:
             f.write(get_beijing_time().strftime('%Y-%m-%d'))
     except OSError as e:
         print(f"写入钉钉去重状态失败: {e}")
 
 
 def push_to_dingtalk(exec_results, summary, config: PushConfig):
-    """推送到钉钉群机器人"""
-    if config.dingtalk_webhook and config.dingtalk_webhook != '' and config.dingtalk_webhook != 'NO':
-        if _dingtalk_already_pushed_today():
-            return
-        content = f'## {summary}'
-        if len(exec_results) >= config.push_plus_max:
-            content += '\n- 账号数量过多，详细情况请前往github actions中查看'
-        else:
-            for exec_result in exec_results:
-                success = exec_result['success']
-                if success is not None and success is True:
-                    content += f'\n- 账号：{exec_result["user"]}刷步数成功，接口返回：{exec_result["msg"]}'
-                else:
-                    content += f'\n- 账号：{exec_result["user"]}刷步数失败，失败原因：{exec_result["msg"]}'
-        pushed = push_dingtalk(config.dingtalk_webhook, f"{format_now()} 刷步数通知", content,
-                               config.dingtalk_secret)
-        if pushed:
-            _mark_dingtalk_pushed()
-    else:
+    """推送到钉钉群机器人：成功当天一次，失败额外一次（独立去重）。"""
+    if not (config.dingtalk_webhook and config.dingtalk_webhook != '' and config.dingtalk_webhook != 'NO'):
         print("未配置 DINGTALK_WEBHOOK 跳过钉钉推送")
+        return
+
+    has_fail = any(r.get('success') is not True for r in exec_results)
+    state_file = DINGTALK_FAIL_STATE if has_fail else DINGTALK_SUCCESS_STATE
+    label = '失败' if has_fail else '成功'
+    if _dingtalk_already_pushed_today(state_file, label):
+        return
+
+    content = f'## {summary}'
+    if len(exec_results) >= config.push_plus_max:
+        content += '\n- 账号数量过多，详细情况请前往github actions中查看'
+    else:
+        for exec_result in exec_results:
+            success = exec_result['success']
+            if success is not None and success is True:
+                content += f'\n- 账号：{exec_result["user"]}刷步数成功，接口返回：{exec_result["msg"]}'
+            else:
+                content += f'\n- 账号：{exec_result["user"]}刷步数失败，失败原因：{exec_result["msg"]}'
+    title = f"{format_now()} 刷步数通知"
+    if has_fail:
+        title += '（有失败）'
+    if push_dingtalk(config.dingtalk_webhook, title, content, config.dingtalk_secret):
+        _mark_dingtalk_pushed(state_file)
