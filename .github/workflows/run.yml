@@ -28,6 +28,8 @@ jobs:
         env:
             CONFIG: ${{ secrets.CONFIG }}
             AES_KEY: ${{ secrets.AES_KEY }}
+            DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+            DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
         run: |
           pip3 install requests pytz pycryptodome
           python3 main.py
